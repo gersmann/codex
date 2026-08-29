@@ -28,16 +28,17 @@ const CODEX_TUI_CLIENT_NAME: &str = "codex-tui";
 const THREAD_ROLLBACK_DEPRECATION_SUMMARY: &str =
     "thread/rollback is deprecated and will be removed soon";
 
-async fn stage_pending_project_metadata(
+async fn reserve_thread_id_and_stage_project_metadata(
     thread_manager: &ThreadManager,
     thread_store: &dyn ThreadStore,
+    requested_thread_id: Option<ThreadId>,
     project_id: Option<&str>,
     operation: &'static str,
 ) -> Result<Option<ThreadId>, JSONRPCErrorError> {
     let Some(project_id) = project_id else {
-        return Ok(None);
+        return Ok(requested_thread_id);
     };
-    let thread_id = thread_manager.reserve_thread_id();
+    let thread_id = requested_thread_id.unwrap_or_else(|| thread_manager.reserve_thread_id());
     thread_store
         .stage_pending_thread_metadata(
             thread_id,
@@ -1094,6 +1095,7 @@ impl ThreadRequestProcessor {
         request_context: RequestContext,
     ) -> Result<(), JSONRPCErrorError> {
         let ThreadStartParams {
+            thread_id,
             model,
             model_provider,
             allow_provider_model_fallback,
@@ -1121,6 +1123,16 @@ impl ThreadRequestProcessor {
             project_id,
             environments,
         } = params;
+        let requested_thread_id = thread_id
+            .map(|thread_id| {
+                let uuid = Uuid::parse_str(&thread_id)
+                    .map_err(|err| invalid_request(format!("invalid thread id: {err}")))?;
+                if uuid.get_version_num() != 7 || uuid.get_variant() != uuid::Variant::RFC4122 {
+                    return Err(invalid_request("threadId must be a UUIDv7"));
+                }
+                Ok(ThreadId::from_u128(uuid.as_u128()))
+            })
+            .transpose()?;
         if matches!(
             history_mode,
             Some(codex_app_server_protocol::ThreadHistoryMode::Paginated)
@@ -1206,6 +1218,7 @@ impl ThreadRequestProcessor {
                 session_start_source,
                 thread_source.map(Into::into),
                 project_id,
+                requested_thread_id,
                 environments,
                 service_name,
                 allow_provider_model_fallback,
@@ -1285,6 +1298,7 @@ impl ThreadRequestProcessor {
         session_start_source: Option<codex_app_server_protocol::ThreadStartSource>,
         thread_source: Option<codex_protocol::protocol::ThreadSource>,
         project_id: Option<String>,
+        requested_thread_id: Option<ThreadId>,
         environment_selections: Option<Vec<TurnEnvironmentSelection>>,
         service_name: Option<String>,
         allow_provider_model_fallback: bool,
@@ -1401,12 +1415,64 @@ impl ThreadRequestProcessor {
             thread_extension_init.insert(selected_capability_roots);
         }
         let mut start_options = StartThreadOptions::new(config);
-        let reserved_thread_id = if start_options.config.ephemeral {
-            None
+        let requested_thread_id_permit = if requested_thread_id.is_some() {
+            Some(
+                listener_task_context
+                    .thread_list_state_permit
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(|err| {
+                        internal_error(format!("failed to acquire thread list state permit: {err}"))
+                    })?,
+            )
         } else {
-            stage_pending_project_metadata(
+            None
+        };
+        if let Some(thread_id) = requested_thread_id {
+            if listener_task_context
+                .thread_manager
+                .get_thread(thread_id)
+                .await
+                .is_ok()
+            {
+                return Err(invalid_request(format!(
+                    "threadId already exists: {thread_id}"
+                )));
+            }
+            match thread_store
+                .read_thread(StoreReadThreadParams {
+                    thread_id,
+                    include_archived: true,
+                    include_history: false,
+                })
+                .await
+            {
+                Ok(_) => {
+                    return Err(invalid_request(format!(
+                        "threadId already exists: {thread_id}"
+                    )));
+                }
+                Err(ThreadStoreError::ThreadNotFound {
+                    thread_id: missing_thread_id,
+                }) if missing_thread_id == thread_id => {}
+                Err(ThreadStoreError::InvalidRequest { message })
+                    if message == format!("no rollout found for thread id {thread_id}") => {}
+                Err(err) => {
+                    return Err(internal_error(format!(
+                        "failed to check whether threadId exists: {err}"
+                    )));
+                }
+            }
+        }
+        let staged_project_metadata = !start_options.config.ephemeral && project_id.is_some();
+        let reserved_thread_id = if start_options.config.ephemeral {
+            requested_thread_id
+        } else {
+            reserve_thread_id_and_stage_project_metadata(
                 listener_task_context.thread_manager.as_ref(),
                 thread_store.as_ref(),
+                requested_thread_id,
                 project_id.as_deref(),
                 "thread/start",
             )
@@ -1448,7 +1514,10 @@ impl ThreadRequestProcessor {
         } = match new_thread {
             Ok(new_thread) => new_thread,
             Err(err) => {
-                remove_pending_project_metadata(thread_store.as_ref(), reserved_thread_id).await;
+                if staged_project_metadata {
+                    remove_pending_project_metadata(thread_store.as_ref(), reserved_thread_id)
+                        .await;
+                }
                 return Err(match err.details() {
                     CodexErrorDetails::InvalidRequest(message) => invalid_request(message.clone()),
                     CodexErrorDetails::UnsupportedOperation(message) => {
@@ -1458,6 +1527,7 @@ impl ThreadRequestProcessor {
                 });
             }
         };
+        drop(requested_thread_id_permit);
         let session_telemetry = thread.session_telemetry();
         session_telemetry.record_startup_phase(
             "thread_start_create_thread",
@@ -4872,9 +4942,10 @@ impl ThreadRequestProcessor {
         let reserved_thread_id = if config.ephemeral {
             None
         } else {
-            stage_pending_project_metadata(
+            reserve_thread_id_and_stage_project_metadata(
                 self.thread_manager.as_ref(),
                 self.thread_store.as_ref(),
+                None,
                 inherited_project_id.as_deref(),
                 "thread/fork",
             )

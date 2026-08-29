@@ -25,6 +25,8 @@ use codex_app_server_protocol::SandboxPolicy;
 use codex_app_server_protocol::ServerNotification;
 use codex_app_server_protocol::TextPosition;
 use codex_app_server_protocol::TextRange;
+use codex_app_server_protocol::ThreadArchiveParams;
+use codex_app_server_protocol::ThreadArchiveResponse;
 use codex_app_server_protocol::ThreadHistoryMode;
 use codex_app_server_protocol::ThreadSource;
 use codex_app_server_protocol::ThreadStartParams;
@@ -69,6 +71,7 @@ use super::analytics::wait_for_analytics_payload;
 const DEFAULT_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const INVALID_REQUEST_ERROR_CODE: i64 = -32600;
 const EXEC_POLICY_PARSE_WARNING_SUMMARY: &str = "Error parsing rules; custom rules not applied.";
+const REQUESTED_THREAD_ID: &str = "01984de2-8f74-7c91-a3b2-5c5e937cf318";
 
 fn is_exec_policy_config_warning(notification: &JSONRPCNotification) -> bool {
     notification.method == "configWarning"
@@ -91,6 +94,31 @@ async fn start_thread_with_model(
         ..Default::default()
     })
     .await
+}
+
+async fn assert_thread_start_duplicate_error(
+    mcp: &mut TestAppServer,
+    thread_id: &str,
+) -> Result<()> {
+    let request_id = mcp
+        .send_thread_start_request_with_auto_env(ThreadStartParams {
+            thread_id: Some(thread_id.to_string()),
+            ..Default::default()
+        })
+        .await?;
+    let error = timeout(
+        DEFAULT_READ_TIMEOUT,
+        mcp.read_stream_until_error_message(RequestId::Integer(request_id)),
+    )
+    .await??;
+
+    assert_eq!(error.id, RequestId::Integer(request_id));
+    assert_eq!(error.error.code, INVALID_REQUEST_ERROR_CODE);
+    assert_eq!(
+        error.error.message,
+        format!("threadId already exists: {thread_id}")
+    );
+    Ok(())
 }
 
 #[tokio::test]
@@ -467,6 +495,114 @@ async fn thread_start_creates_thread_and_emits_started() -> Result<()> {
     let started: ThreadStartedNotification =
         serde_json::from_value(notif.params.expect("params must be present"))?;
     assert_eq!(started.thread, thread);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn thread_start_uses_requested_id_and_rejects_loaded_or_persisted_duplicates() -> Result<()> {
+    let server = create_mock_responses_server_repeating_assistant("Done").await;
+    let codex_home = TempDir::new()?;
+    create_config_toml_without_approval_policy(codex_home.path(), &server.uri())?;
+
+    let mut mcp = TestAppServer::builder()
+        .with_codex_home(codex_home.path())
+        .build_initialized()
+        .await?;
+    let ThreadStartResponse { thread, .. } = mcp
+        .start_thread(ThreadStartParams {
+            thread_id: Some(REQUESTED_THREAD_ID.to_string()),
+            ..Default::default()
+        })
+        .await?;
+    let started: ThreadStartedNotification = timeout(
+        DEFAULT_READ_TIMEOUT,
+        mcp.read_notification("thread/started"),
+    )
+    .await??;
+
+    assert_eq!(thread.id, REQUESTED_THREAD_ID);
+    assert_eq!(started.thread, thread);
+
+    assert_thread_start_duplicate_error(&mut mcp, REQUESTED_THREAD_ID).await?;
+
+    timeout(
+        DEFAULT_READ_TIMEOUT,
+        mcp.start_turn_and_wait_for_completion(TurnStartParams {
+            thread_id: thread.id,
+            input: vec![V2UserInput::Text {
+                text: "materialize".to_string(),
+                text_elements: Vec::new(),
+            }],
+            ..Default::default()
+        }),
+    )
+    .await??;
+    let rollout_path = thread.path.context("thread should have a rollout path")?;
+    assert!(rollout_path.exists());
+    timeout(DEFAULT_READ_TIMEOUT, mcp.shutdown_gracefully()).await??;
+    drop(mcp);
+
+    let mut mcp = TestAppServer::builder()
+        .with_codex_home(codex_home.path())
+        .build_initialized()
+        .await?;
+    assert_thread_start_duplicate_error(&mut mcp, REQUESTED_THREAD_ID).await?;
+
+    let _: ThreadArchiveResponse = mcp
+        .request(|request_id| ClientRequest::ThreadArchive {
+            request_id,
+            params: ThreadArchiveParams {
+                thread_id: REQUESTED_THREAD_ID.to_string(),
+            },
+        })
+        .await?;
+    assert_thread_start_duplicate_error(&mut mcp, REQUESTED_THREAD_ID).await?;
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn thread_start_rejects_invalid_requested_id() -> Result<()> {
+    let server = create_mock_responses_server_repeating_assistant("Done").await;
+    let codex_home = TempDir::new()?;
+    create_config_toml_without_approval_policy(codex_home.path(), &server.uri())?;
+    let mut mcp = TestAppServer::builder()
+        .with_codex_home(codex_home.path())
+        .build_initialized()
+        .await?;
+
+    for (thread_id, expected_message) in [
+        ("not-a-uuid", "invalid thread id:"),
+        (
+            "550e8400-e29b-41d4-a716-446655440000",
+            "threadId must be a UUIDv7",
+        ),
+        (
+            "01984de2-8f74-7c91-23b2-5c5e937cf318",
+            "threadId must be a UUIDv7",
+        ),
+    ] {
+        let request_id = mcp
+            .send_thread_start_request_with_auto_env(ThreadStartParams {
+                thread_id: Some(thread_id.to_string()),
+                ..Default::default()
+            })
+            .await?;
+        let error = timeout(
+            DEFAULT_READ_TIMEOUT,
+            mcp.read_stream_until_error_message(RequestId::Integer(request_id)),
+        )
+        .await??;
+
+        assert_eq!(error.id, RequestId::Integer(request_id));
+        assert_eq!(error.error.code, INVALID_REQUEST_ERROR_CODE);
+        assert!(
+            error.error.message.starts_with(expected_message),
+            "unexpected error for {thread_id}: {}",
+            error.error.message
+        );
+    }
 
     Ok(())
 }
@@ -1080,6 +1216,7 @@ async fn thread_start_ephemeral_remains_pathless() -> Result<()> {
 
     let req_id = mcp
         .send_thread_start_request_with_auto_env(ThreadStartParams {
+            thread_id: Some(REQUESTED_THREAD_ID.to_string()),
             model: Some("gpt-5.2".to_string()),
             ephemeral: Some(true),
             ..Default::default()
@@ -1093,6 +1230,7 @@ async fn thread_start_ephemeral_remains_pathless() -> Result<()> {
     .await??;
     let resp_result = resp.result.clone();
     let ThreadStartResponse { thread, .. } = to_response::<ThreadStartResponse>(resp)?;
+    assert_eq!(thread.id, REQUESTED_THREAD_ID);
     assert!(
         thread.ephemeral,
         "ephemeral threads should be marked explicitly"
